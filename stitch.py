@@ -1,6 +1,10 @@
 import cv2
 import numpy as np
 import os
+import argparse
+import csv
+import re
+from pathlib import Path
 from datetime import datetime
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -15,19 +19,24 @@ os.makedirs(
     exist_ok=True
 )
 
-#pre made images used when stitch.py is run directly
-TEST_IMAGE_PATHS = [
-    "images/test_01_x150_y000.jpg",
-    "images/test_02_x100_y000.jpg",
-    "images/test_03_x050_y000.jpg",
-    "images/test_04_x000_y000.jpg",
-]
-TEST_POSITIONS = [(150, 0), (100, 0), (50, 0), (0, 0)]
-
-# PRELOADED_OUTPUT_PATH = os.path.join(
-#     OUTPUT_FOLDER,
-#     "preloaded_stitched.jpg"
-# )
+# Offline test settings. Paths are relative to this file, not the terminal.
+TEST_IMAGE_FOLDER = Path(BASE_DIR) / "captures_only" / "20261204_155426_890513"
+# Empty = automatically discover ALL capture_###_x..._y..._z....jpg files.
+# To select specific files instead, put their names here in a list.
+TEST_IMAGE_PATHS = []
+# Crop measured in the original 1920 x 1080 camera frames.
+OFFLINE_CROP_CENTER = (1037, 704)
+OFFLINE_CROP_SIZE = 260
+OFFLINE_FRAME_SIZE = (1920, 1080)
+# Initial motor-to-image calibration from the uploaded scan; not a physical unit.
+OFFLINE_X_PIXELS_PER_UNIT = -114.0 / 106.0
+OFFLINE_X_TO_Y_PIXELS_PER_UNIT = -2.0 / 106.0  # slight camera/stage skew
+OFFLINE_Y_PIXELS_PER_UNIT = 112.0 / 106.0
+OFFLINE_EXPECTED_TOLERANCE = 12.0  # pixels
+OFFLINE_NCC_MIN_SCORE = 0.35
+OFFLINE_NCC_MIN_PEAK_GAP = 0.06
+OFFLINE_SIFT_CONTRAST = 0.015
+CAPTURE_PATTERN = re.compile(r"capture_(\d+)_x(-?\d+)_y(-?\d+)_z(-?\d+)\.jpe?g", re.I)
 
 # Where image 2 belongs relative to image 1
 # right
@@ -587,7 +596,8 @@ def find_mutual_sift_matches(
     img1,
     img2,
     direction,
-    max_overlap
+    max_overlap,
+    contrast_threshold=0.04
 ):
     """
     Find sift matches inside the possible overlap area.
@@ -619,7 +629,7 @@ def find_mutual_sift_matches(
         max_overlap
     )
 
-    sift = cv2.SIFT_create()
+    sift = cv2.SIFT_create(contrastThreshold=contrast_threshold)
 
     kp1, des1 = sift.detectAndCompute(
         gray1,
@@ -726,7 +736,9 @@ def estimate_translation(
     matches,
     direction,
     min_overlap,
-    max_overlap
+    max_overlap,
+    expected_shift=None,
+    expected_tolerance=12.0
 ):
     """
     estimate a translation only transformation.
@@ -870,6 +882,11 @@ def estimate_translation(
             )
         )
 
+
+    # Offline only: reject repetitive features with plausible direction but
+    # the wrong displacement. Live callers retain the original behavior.
+    if expected_shift is not None:
+        geometry_ok &= np.hypot(dx - expected_shift[0], dy - expected_shift[1]) <= expected_tolerance
 
     # keep only geometrically possible matches
 
@@ -1560,51 +1577,244 @@ def finish_stitching():
     )
 
  
-# main test
+# OFFLINE CROPPED SCAN (does not open the camera or connect to the Pico)
+
+def discover_test_images(folder):
+    """Read actual positions from filenames; sort by capture number (serpentine)."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        raise FileNotFoundError(f"Scan folder not found: {folder}")
+    paths = [folder / p for p in TEST_IMAGE_PATHS] if TEST_IMAGE_PATHS else list(folder.iterdir())
+    records = []
+    for path in paths:
+        match = CAPTURE_PATTERN.fullmatch(path.name)
+        if match is None:
+            if TEST_IMAGE_PATHS:
+                raise ValueError(f"Invalid capture filename: {path.name}")
+            continue
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        number, x, y, z = map(int, match.groups())
+        records.append((number, x, y, z, path))
+    records.sort(key=lambda r: r[0])
+    if not records:
+        raise RuntimeError(f"No matching capture images in {folder}")
+    if len({r[0] for r in records}) != len(records):
+        raise ValueError("Duplicate capture numbers found.")
+    if len({r[3] for r in records}) != 1:
+        raise ValueError("Multiple Z heights found; stitch each height separately.")
+    if len({(r[1], r[2]) for r in records}) != len(records):
+        raise ValueError("Duplicate XY positions found; select one capture per position.")
+    return records
+
+
+def crop_visible_region(frame, center=OFFLINE_CROP_CENTER, size=OFFLINE_CROP_SIZE):
+    h, w = frame.shape[:2]
+    if (w, h) != OFFLINE_FRAME_SIZE:
+        raise ValueError(f"Expected {OFFLINE_FRAME_SIZE} camera resolution, got {(w, h)}. Recalibrate crop.")
+    cx, cy = center
+    left, top = cx - size // 2, cy - size // 2
+    if size <= 0 or left < 0 or top < 0 or left + size > w or top + size > h:
+        raise ValueError("Crop is outside image bounds.")
+    return frame[top:top + size, left:left + size].copy()
+
+
+def nominal_shift(p1, p2):
+    dx, dy = np.asarray(p2, dtype=float) - p1
+    return np.array([dx * OFFLINE_X_PIXELS_PER_UNIT,
+                     dy * OFFLINE_Y_PIXELS_PER_UNIT + dx * OFFLINE_X_TO_Y_PIXELS_PER_UNIT])
+
+
+def offline_neighbors(positions):
+    """Adjacent grid neighbors, including across scan rows; no skipped cells."""
+    lookup = {p: i for i, p in enumerate(positions)}
+    xs = sorted({x for x, y in positions})
+    ys = sorted({y for x, y in positions})
+    xnext = dict(zip(xs, xs[1:]))
+    ynext = dict(zip(ys, ys[1:]))
+    for i, (x, y) in enumerate(positions):
+        for other in ((xnext.get(x), y), (x, ynext.get(y))):
+            j = lookup.get(other)
+            if j is not None:
+                yield i, j
+
+
+def highpass_gray(frame):
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    return gray - cv2.GaussianBlur(gray, (0, 0), 2)
+
+
+def template_shift(a, b, expected):
+    """Normalized cross-correlation of a fixed overlap patch, near motor prior."""
+    h, w = a.shape
+    ex, ey = np.rint(expected).astype(int)
+    margin = int(np.ceil(OFFLINE_EXPECTED_TOLERANCE)) + 1
+    x0, x1 = max(0, ex)+margin, min(w, w+ex)-margin
+    y0, y1 = max(0, ey)+margin, min(h, h+ey)-margin
+    if x1-x0 < 24 or y1-y0 < 24:
+        raise RuntimeError("Not enough common area for template matching")
+    template = a[y0:y1, x0:x1]
+    if float(template.std()) < 0.5:
+        raise RuntimeError("Overlap patch has too little texture")
+    search = b[y0-ey-margin:y1-ey+margin, x0-ex-margin:x1-ex+margin]
+    scores = cv2.matchTemplate(search, template, cv2.TM_CCOEFF_NORMED)
+    _, peak, _, (x, y) = cv2.minMaxLoc(scores)
+    remaining = np.ones(scores.shape, bool)
+    remaining[max(0,y-3):y+4, max(0,x-3):x+4] = False
+    gap = peak - float(scores[remaining].max())
+    return np.array([ex+margin-x, ey+margin-y], float), peak, gap
+
+
+def verify_template_shift(a, b, expected):
+    forward, score1, gap1 = template_shift(a, b, expected)
+    reverse, score2, gap2 = template_shift(b, a, -expected)
+    score, gap = min(score1, score2), min(gap1, gap2)
+    shift = (forward-reverse)/2
+    if (score < OFFLINE_NCC_MIN_SCORE or gap < OFFLINE_NCC_MIN_PEAK_GAP
+            or np.linalg.norm(forward+reverse) > 2
+            or np.linalg.norm(shift-expected) > OFFLINE_EXPECTED_TOLERANCE):
+        raise RuntimeError(f"Ambiguous template match (score={score:.3f}, peak gap={gap:.3f})")
+    return shift, score, gap
+
+
+def solve_offline_transforms(positions, accepted_edges):
+    """Global least squares: accepted image edges refine a motor-coordinate grid prior.
+
+    No chaining across an entire serpentine scan: prevents accumulated drift.
+    Every image stays in the mosaic, even if its features cannot be matched.
+    """
+    n = len(positions)
+    nominal = np.array([nominal_shift(positions[0], p) for p in positions])
+    A = [row for row in np.eye(n)]
+    B = [row for row in nominal]
+    # SIFT edges get greater weight than template edges; both refine the prior.
+    for i, j, shift, weight in accepted_edges:
+        row = np.zeros(n)
+        row[i], row[j] = -weight, weight
+        A.append(row)
+        B.append(weight * shift)
+    xy = np.linalg.lstsq(np.asarray(A), np.asarray(B), rcond=None)[0]
+    xy -= xy[0].copy()
+    transforms = []
+    for x, y in xy:
+        H = np.eye(3, dtype=np.float64)
+        H[0, 2], H[1, 2] = x, y
+        transforms.append(H)
+    return transforms
+
+
+def build_offline_mosaic(frames, transforms):
+    """Feather every tile on all four edges, independent of serpentine order.
+
+    Uses the original translation model; local warps avoid allocating a full
+    canvas per frame. Black pixels in a solar cell are valid image content.
+    """
+    boxes = [(H[0, 2], H[1, 2], f.shape[1], f.shape[0]) for f, H in zip(frames, transforms)]
+    xmin = int(np.floor(min(x for x, y, w, h in boxes)))
+    ymin = int(np.floor(min(y for x, y, w, h in boxes)))
+    xmax = int(np.ceil(max(x + w for x, y, w, h in boxes)))
+    ymax = int(np.ceil(max(y + h for x, y, w, h in boxes)))
+    total = np.zeros((ymax-ymin, xmax-xmin, 3), np.float32)
+    weights = np.zeros(total.shape[:2], np.float32)
+    for frame, (x, y, w, h) in zip(frames, boxes):
+        xx, yy = x-xmin, y-ymin
+        ix, iy = int(np.floor(xx)), int(np.floor(yy))
+        ww, hh = min(w+1, total.shape[1]-ix), min(h+1, total.shape[0]-iy)
+        dx = np.minimum(np.arange(w)+1, w-np.arange(w))
+        dy = np.minimum(np.arange(h)+1, h-np.arange(h))
+        weight = np.minimum(np.minimum(dy[:, None], dx[None, :]), 30).astype(np.float32) / 30
+        H = np.array([[1., 0., xx-ix], [0., 1., yy-iy]])
+        local_weight = cv2.warpAffine(weight, H, (ww, hh))
+        local = cv2.warpAffine(frame.astype(np.float32)*weight[..., None], H, (ww, hh))
+        total[iy:iy+hh, ix:ix+ww] += local
+        weights[iy:iy+hh, ix:ix+ww] += local_weight
+    return np.clip(total / np.maximum(weights[..., None], 1e-8), 0, 255).astype(np.uint8)
+
+
+def write_image(path, image):
+    if not cv2.imwrite(str(path), image):
+        raise OSError(f"Could not save {path}")
+
+
+def run_offline(folder=TEST_IMAGE_FOLDER, output=None, strict=False):
+    records = discover_test_images(folder)
+    out = Path(output) if output else Path(OUTPUT_FOLDER) / ("offline_" + Path(folder).name + "_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
+    out.mkdir(parents=True, exist_ok=True)
+    debug = out / "matches"
+    debug.mkdir(exist_ok=True)
+    frames, positions = [], []
+    for number, x, y, z, path in records:
+        image = cv2.imread(str(path))
+        if image is None:
+            raise RuntimeError(f"Could not load {path}")
+        frames.append(crop_visible_region(image))
+        positions.append((x, y))
+    write_image(out / "crop_preview.png", frames[0])
+    print(f"Loaded {len(frames)} images; crop {OFFLINE_CROP_SIZE} x {OFFLINE_CROP_SIZE}")
+    xs, ys = {x for x, y in positions}, {y for x, y in positions}
+    missing = sorted({(x, y) for x in xs for y in ys} - set(positions))
+    if missing:
+        print(f"WARNING: {len(missing)} missing positions in observed rectangular grid: {missing}")
+    accepted, logs = [], []
+    highpass = [highpass_gray(frame) for frame in frames]
+    for i, j in offline_neighbors(positions):
+        p1, p2 = positions[i], positions[j]
+        direction = determine_direction(*p1, *p2)
+        expected = nominal_shift(p1, p2)
+        label = f"{records[i][0]:03d}_{records[j][0]:03d}"
+        print(f"\nPair {label}: {direction}; expected {expected.round(2)}")
+        reason = ""
+        measured = None
+        ncc_score, ncc_gap = "", ""
+        try:
+            kp1, kp2, matches = find_mutual_sift_matches(frames[i], frames[j], direction, MAX_OVERLAP, OFFLINE_SIFT_CONTRAST)
+            H, inliers = estimate_translation(frames[i], kp1, kp2, matches, direction, MIN_OVERLAP, MAX_OVERLAP,
+                                             expected, OFFLINE_EXPECTED_TOLERANCE)
+            measured = H[:2, 2].copy()
+            accepted.append((i, j, measured, 2.0))
+            match_dir = debug / label
+            match_dir.mkdir(exist_ok=True)
+            save_match_debug_images(frames[i], frames[j], kp1, kp2, matches, inliers, str(match_dir))
+            status = "SIFT"
+            print("Accepted SIFT translation")
+        except RuntimeError as exc:
+            reason = str(exc)
+            try:
+                measured, ncc_score, ncc_gap = verify_template_shift(highpass[i], highpass[j], expected)
+                accepted.append((i, j, measured, 1.5))
+                status = "TEMPLATE_NCC"
+                print(f"SIFT rejected; accepted template translation {measured}, score={ncc_score:.3f}")
+            except RuntimeError as ncc_exc:
+                reason += f"; {ncc_exc}"
+                status = "MOTOR_PRIOR_ONLY"
+                print(f"WARNING: {reason} Using coordinate prior for this pair (not a measured alignment).")
+        logs.append([records[i][0], records[j][0], direction, status, *expected,
+                     *(measured if measured is not None else ("", "")), ncc_score, ncc_gap, reason])
+    with (out / "alignment_report.csv").open("w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["capture_a", "capture_b", "direction", "method", "expected_dx", "expected_dy", "measured_dx", "measured_dy", "ncc_score", "ncc_peak_gap", "reason"])
+        writer.writerows(logs)
+    if strict and (len(accepted) != len(logs) or not logs or missing):
+        raise RuntimeError(f"Strict mode: not all neighboring pairs were verified or grid incomplete. See {out / 'alignment_report.csv'}")
+    transforms = solve_offline_transforms(positions, accepted)
+    with (out / "image_placements.csv").open("w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["capture", "x", "y", "z", "mosaic_dx", "mosaic_dy", "has_accepted_image_edge"])
+        supported = {i for a, b, _, _ in accepted for i in (a, b)}
+        for i, (record, H) in enumerate(zip(records, transforms)):
+            writer.writerow([*record[:4], H[0, 2], H[1, 2], i in supported])
+    mosaic = build_offline_mosaic(frames, transforms)
+    write_image(out / "final_mosaic.png", mosaic)
+    counts = {method: sum(row[3] == method for row in logs) for method in ("SIFT", "TEMPLATE_NCC", "MOTOR_PRIOR_ONLY")}
+    print(f"\nImages included: {len(frames)}; adjacent pairs: {len(logs)}; methods: {counts}")
+    print(f"Mosaic saved: {out / 'final_mosaic.png'}")
+    return out
+
 
 if __name__ == "__main__":
-
-    os.makedirs(
-        OUTPUT_FOLDER,
-        exist_ok=True
-    )
-
-    print("\nStarting offline mosaic test...")
-
-    print(
-        "Allowed overlap:",
-        f"{MIN_OVERLAP * 100:.0f}% "
-        "to "
-        f"{MAX_OVERLAP * 100:.0f}%"
-    )
-
-    print()
-
-    # fake scan positions for offline testing
-    # these just help process_image follow the same workflow
-    positions = []
-
-    for path, (x, y) in zip(
-    TEST_IMAGE_PATHS,
-    TEST_POSITIONS
-    ):
-
-        print("Loading:", path)
-
-        img = cv2.imread(path)
-
-        if img is None:
-            raise RuntimeError(
-                f"Could not load image: {path}"
-            )
-
-        process_image(
-            img,
-            x,
-            y,
-            path
-        )
-
-    finish_stitching()
-
-    print("pre loaded test complete.")
+    parser = argparse.ArgumentParser(description="Stitch saved cropped solar-cell captures without camera or motor.")
+    parser.add_argument("--folder", type=Path, default=TEST_IMAGE_FOLDER, help="Folder containing original capture JPGs")
+    parser.add_argument("--output", type=Path, default=None, help="Optional output folder")
+    parser.add_argument("--strict", action="store_true", help="Reject a mosaic if any adjacent pair lacks accepted image registration or observed grid is incomplete")
+    args = parser.parse_args()
+    run_offline(args.folder, args.output, args.strict)

@@ -15,14 +15,13 @@ from stitch import (
 
 # SETTINGS
 
-OUTPUT_FOLDER = "camera_test_output"
+# folder for images that are sent to the stitcher
+STITCH_OUTPUT_FOLDER = "camera_test_output"
+
+# folder for images taken in capture-only mode
+CAPTURE_ONLY_FOLDER = "captures_only"
 
 USE_MOTOR = False
-
-os.makedirs(
-    OUTPUT_FOLDER,
-    exist_ok=True
-)
 
 # capture numbers restart every run, so the run time
 # keeps new captures from overwriting older ones
@@ -41,6 +40,55 @@ CAMERA_SETTLE_SECONDS = 1.0
 # remove frames that may have been captured
 # while the motor was moving
 CAMERA_FLUSH_FRAMES = 8
+
+
+# MODE SELECTION
+
+def choose_mode():
+
+    # returns True for capture + stitch,
+    # False for capture-only (images are just saved)
+
+    print("Select mode:")
+    print("  1 = capture + stitch")
+    print(
+        "  2 = capture only "
+        "(save images, no stitching)"
+    )
+
+    while True:
+
+        choice = input(
+            "Enter 1 or 2: "
+        ).strip()
+
+        if choice == "1":
+            return True
+
+        if choice == "2":
+            return False
+
+        print("Invalid choice.")
+
+
+STITCH_ENABLED = choose_mode()
+
+if STITCH_ENABLED:
+    OUTPUT_FOLDER = STITCH_OUTPUT_FOLDER
+    print("Mode: capture + stitch")
+else:
+    OUTPUT_FOLDER = CAPTURE_ONLY_FOLDER
+    print(
+        "Mode: capture only - images will be "
+        "saved without stitching."
+    )
+
+os.makedirs(
+    OUTPUT_FOLDER,
+    exist_ok=True
+)
+
+print("Saving images to:", OUTPUT_FOLDER)
 
 
 # IMAGE STITCHING QUEUE
@@ -309,12 +357,18 @@ print(
 
 
 # START STITCHING THREAD
+# (only in stitch mode - capture-only never
+# touches the stitching pipeline)
 
-stitch_thread = threading.Thread(
-    target=stitching_worker
-)
+stitch_thread = None
 
-stitch_thread.start()
+if STITCH_ENABLED:
+
+    stitch_thread = threading.Thread(
+        target=stitching_worker
+    )
+
+    stitch_thread.start()
 
 
 # MAIN SCAN LOOP
@@ -443,6 +497,10 @@ try:
             path
         )
 
+        # capture-only mode stops here
+        if not STITCH_ENABLED:
+            continue
+
         # SEND IMAGE TO STITCHING THREAD
 
         image_queue.put(
@@ -472,17 +530,19 @@ finally:
 
     cv2.destroyAllWindows()
 
-    # wait for every captured image
-    # to finish processing
-    image_queue.join()
+    if STITCH_ENABLED:
 
-    # stop worker thread
-    image_queue.put(None)
+        # wait for every captured image
+        # to finish processing
+        image_queue.join()
 
-    stitch_thread.join()
+        # stop worker thread
+        image_queue.put(None)
 
-    # make final mosaic
-    finish_stitching()
+        stitch_thread.join()
+
+        # make final mosaic
+        finish_stitching()
 
     print(
         "Images captured:",
